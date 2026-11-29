@@ -18,6 +18,15 @@ pub enum BinaryJob {
         first: i64,
         last: i64,
     },
+    /// `get_range backfill`: an older slice that moves `first_record` back.
+    /// `repair` is set on the newest slice only. A backfill-only group never gets
+    /// the binaries pass, so that slice runs part repair first when it is enabled.
+    BackfillRange {
+        group: String,
+        first: i64,
+        last: i64,
+        repair: bool,
+    },
 }
 
 /// One active group and where the server and the database each think it ends.

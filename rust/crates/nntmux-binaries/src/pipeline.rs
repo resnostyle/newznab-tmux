@@ -6,7 +6,6 @@
 
 use std::collections::HashMap;
 
-use chrono::DateTime;
 use nntmux_core::hashing::{binary_identity_hash, collection_hash};
 use nntmux_core::naming_regex::NamingRegexes;
 use nntmux_core::utf8;
@@ -150,12 +149,7 @@ fn join_tokens(xref_header: &str) -> String {
 }
 
 fn parse_unix(date: &str) -> Option<i64> {
-    if let Ok(number) = date.parse::<i64>() {
-        return Some(number);
-    }
-    DateTime::parse_from_rfc2822(date)
-        .ok()
-        .map(|parsed| parsed.timestamp())
+    crate::dates::header_time(date)
 }
 
 fn truncate_bytes(value: &str, max: usize) -> String {

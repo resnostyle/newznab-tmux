@@ -11,7 +11,7 @@ use nntmux_binaries::blacklist::{GroupLists, Rule};
 use nntmux_binaries::db::{self, ShortGroupRow, StoredGroup};
 use nntmux_binaries::header::article_range;
 use nntmux_binaries::pipeline::{self, OverviewHeader, PreparedHeader, Skip};
-use nntmux_binaries::ranges::{self, ArticleWindow, NewGroupScan, ServerSpan};
+use nntmux_binaries::ranges::{self, NewGroupScan, ServerSpan};
 use nntmux_binaries::schedule::{self, BinaryJob};
 use nntmux_core::config::{CbpConfig, NntpConfig, TlsConfig};
 use nntmux_core::db::IngestionConfig;
@@ -21,13 +21,24 @@ use sqlx::{MySqlPool, Row};
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
+use crate::dates::ArticleDates;
+
 enum Mode {
     /// Move the group cursor the way `updateGroup` does.
     Follow,
-    /// `articles:get-range` binaries mode.
-    Range,
+    /// `articles:get-range`, in binaries (`Newest`) or backfill (`Oldest`) mode.
+    Range(Cursor),
     /// Fetch recorded holes. The cursor stays put.
     Repair { wanted: Vec<i64> },
+}
+
+/// Which end of the group a range scan moves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cursor {
+    /// `last_record` moves forward.
+    Newest,
+    /// `first_record` moves back.
+    Oldest,
 }
 
 pub async fn groups_update(
@@ -67,11 +78,6 @@ pub async fn run(pool: &MySqlPool) -> Result<()> {
     let nntp = NntpConfig::from_env()?;
     let tls = TlsConfig::from_env()?;
     let cbp = CbpConfig::from_env()?;
-    if ingestion.new_group_scan_method == 1 {
-        warn!(
-            "new_group_scan_method is days; this Rust scan uses the message-count window until daytopost lands in M4"
-        );
-    }
     db::mark_binary_run(pool).await?;
     groups_update(pool, &nntp, &tls, ingestion.nntp_retries).await?;
 
@@ -81,7 +87,8 @@ pub async fn run(pool: &MySqlPool) -> Result<()> {
         i64::try_from(ingestion.max_headers_per_iteration).unwrap_or(i64::MAX),
     );
     info!(jobs = jobs.len(), "binaries queue built");
-    run_jobs(pool, &nntp, &tls, &ingestion, &cbp, jobs).await
+    let limit = usize::from(ingestion.binary_threads).max(1);
+    run_jobs(pool, &nntp, &tls, &ingestion, &cbp, jobs, limit).await
 }
 
 pub async fn repair_one(pool: &MySqlPool, group: &str) -> Result<()> {
@@ -102,6 +109,10 @@ struct Shared {
     rules: Vec<Rule>,
     first_records: HashMap<String, i64>,
     part_repair: bool,
+    /// `safe_part_repair` picks the scan type for `get-range`: `update` when on, `backfill` when off.
+    safe_part_repair: bool,
+    /// `new_group_scan_method = days`: a new group's window starts this many days back.
+    new_group_days: Option<i64>,
     repair_limit: i64,
     repair_tries: i64,
     message_buffer: i64,
@@ -141,6 +152,9 @@ impl Shared {
             rules,
             first_records: db::first_records(pool).await?,
             part_repair: ingestion.part_repair,
+            safe_part_repair: ingestion.safe_part_repair,
+            new_group_days: (ingestion.new_group_scan_method == 1)
+                .then(|| i64::from(ingestion.new_group_days_to_scan)),
             repair_limit: i64::try_from(ingestion.max_part_repair).unwrap_or(15_000),
             repair_tries: i64::from(ingestion.part_repair_max_tries),
             message_buffer: i64::try_from(ingestion.max_messages)
@@ -151,17 +165,18 @@ impl Shared {
     }
 }
 
-async fn run_jobs(
+/// Run jobs with at most `limit` in flight. One NNTP connection per job.
+pub async fn run_jobs(
     pool: &MySqlPool,
     nntp: &NntpConfig,
     tls: &TlsConfig,
     ingestion: &IngestionConfig,
     cbp: &CbpConfig,
     jobs: Vec<BinaryJob>,
+    limit: usize,
 ) -> Result<()> {
     let shared = Arc::new(Shared::load(pool, ingestion).await?);
     let settings = client_settings(nntp, tls, ingestion.nntp_retries)?;
-    let limit = usize::from(ingestion.binary_threads).max(1);
     let permits = Arc::new(Semaphore::new(limit));
     let mut running = Vec::new();
     for job in jobs {
@@ -193,6 +208,7 @@ async fn run_job(
     let group_name = match &job {
         BinaryJob::UpdateHeaders { group }
         | BinaryJob::GetRange { group, .. }
+        | BinaryJob::BackfillRange { group, .. }
         | BinaryJob::PartRepair { group } => group.clone(),
     };
     let Some(stored) = db::group_by_name(pool, &group_name).await? else {
@@ -209,10 +225,30 @@ async fn run_job(
                 &stored,
                 first,
                 last,
-                Mode::Range,
+                Mode::Range(Cursor::Newest),
             )
-            .await?;
-            Ok(())
+            .await
+        }
+        BinaryJob::BackfillRange {
+            first,
+            last,
+            repair,
+            ..
+        } => {
+            if repair && shared.part_repair {
+                repair_group(pool, settings, cbp, shared, &stored).await?;
+            }
+            scan_window(
+                pool,
+                settings,
+                cbp,
+                shared,
+                &stored,
+                first,
+                last,
+                Mode::Range(Cursor::Oldest),
+            )
+            .await
         }
         BinaryJob::UpdateHeaders { .. } => follow_group(pool, settings, cbp, shared, &stored).await,
     }
@@ -238,23 +274,28 @@ async fn follow_group(
         }
         Err(err) => return Err(err.into()),
     };
+    let server_first = i64::try_from(summary.first).unwrap_or(i64::MAX);
+    let server_last = i64::try_from(summary.last).unwrap_or(i64::MAX);
     let window = if group.last_record == 0 {
+        let days_first = match shared.new_group_days {
+            Some(days) => {
+                let mut dates =
+                    ArticleDates::new(pool, &mut client, group.id, server_first, server_last);
+                Some(dates.daytopost(days).await?)
+            }
+            None => None,
+        };
         ranges::new_group_window(NewGroupScan {
             server: ServerSpan {
-                first: i64::try_from(summary.first).unwrap_or(i64::MAX),
-                last: i64::try_from(summary.last).unwrap_or(i64::MAX),
+                first: server_first,
+                last: server_last,
             },
             message_buffer: shared.message_buffer,
             messages_to_scan: shared.new_messages,
-            days_first: None,
+            days_first,
         })
     } else {
-        ranges::existing_group_window(
-            group.last_record,
-            i64::try_from(summary.last).unwrap_or(i64::MAX),
-            shared.message_buffer,
-            0,
-        )
+        ranges::existing_group_window(group.last_record, server_last, shared.message_buffer, 0)
     };
     client.quit().await;
     if window.total <= 0 {
@@ -324,14 +365,34 @@ async fn scan_window(
     first: i64,
     last: i64,
     mode: Mode,
-) -> Result<ArticleWindow> {
+) -> Result<()> {
     let mut client = NntpClient::connect(settings.clone()).await?;
     if let Err(NntpError::NoSuchGroup(_)) = client.select_group(&group.name).await {
         db::disable_group(pool, group.id).await?;
         bail!("group {} is not on the server", group.name);
     }
-    let records = client.xover(&format!("{first}-{last}")).await?;
-    client.quit().await;
+    let records = match client.xover(&format!("{first}-{last}")).await {
+        Ok(records) => {
+            client.quit().await;
+            records
+        }
+        Err(err) => {
+            client.quit().await;
+            // A backfill-only group has no later binaries pass. Record the range so
+            // part repair can fetch it, without spending a retry on the failure.
+            if shared.part_repair && matches!(mode, Mode::Range(_)) {
+                db::defer_range(pool, group.id, first, last).await?;
+                warn!(
+                    group = %group.name,
+                    first,
+                    last,
+                    error = %err,
+                    "header download failed; range deferred to part repair"
+                );
+            }
+            return Err(err.into());
+        }
+    };
 
     let now = now_unix();
     let lists = GroupLists::for_group(&group.name, &shared.rules);
@@ -389,6 +450,14 @@ async fn scan_window(
         }
     }
 
+    // PHP's `scan($type)`: `update` (Follow, or a get-range with safe_part_repair)
+    // also records holes the server never returned; `backfill` records only the
+    // articles that failed to store.
+    let update_scan = match &mode {
+        Mode::Follow => true,
+        Mode::Range(_) => shared.safe_part_repair,
+        Mode::Repair { .. } => false,
+    };
     match &mode {
         Mode::Repair { .. } => {
             let stored: Vec<i64> = repaired
@@ -397,13 +466,13 @@ async fn scan_window(
                 .collect();
             db::remove_repaired(pool, group.id, &stored).await?;
         }
-        Mode::Follow if shared.part_repair => {
+        _ if !shared.part_repair => {}
+        _ if update_scan => {
             let mut missing = ranges::missing_numbers(first, last, &received);
             missing.extend(failed);
             db::add_missing(pool, group.id, &missing).await?;
         }
-        Mode::Range if shared.part_repair => db::add_missing(pool, group.id, &failed).await?,
-        _ => {}
+        _ => db::add_missing(pool, group.id, &failed).await?,
     }
 
     let span = article_range(
@@ -432,7 +501,7 @@ async fn scan_window(
                 db::advance_cursor_without_articles(pool, group.id, last).await?;
             }
         }
-        Mode::Range => {
+        Mode::Range(Cursor::Newest) => {
             if let Some((_, high)) = span {
                 let high = i64::try_from(high).unwrap_or(last);
                 if high > group.last_record {
@@ -441,16 +510,19 @@ async fn scan_window(
                 }
             }
         }
+        Mode::Range(Cursor::Oldest) => {
+            if let Some((low, _)) = span {
+                let low = i64::try_from(low).unwrap_or(first);
+                if low < group.first_record {
+                    let first_unix = unix_of(&records, low).unwrap_or(now);
+                    db::advance_first_record(pool, group.id, low, first_unix).await?;
+                }
+            }
+        }
         Mode::Repair { .. } => {}
     }
     info!(group = %group.name, first, last, kept = prepared.len(), "scanned");
-    Ok(ArticleWindow {
-        first,
-        last,
-        group_last: last,
-        total: last - first,
-        is_new: false,
-    })
+    Ok(())
 }
 
 fn prepare_record(
@@ -499,11 +571,7 @@ fn unix_of(records: &[OverviewRecord], number: i64) -> Option<i64> {
         let found = record.get("Number")?.parse::<i64>().ok()?;
         (found == number).then(|| record.get("Date").cloned())?
     })?;
-    text.parse().ok().or_else(|| {
-        chrono::DateTime::parse_from_rfc2822(&text)
-            .ok()
-            .map(|parsed| parsed.timestamp())
-    })
+    nntmux_binaries::dates::header_time(&text)
 }
 
 fn client_settings(nntp: &NntpConfig, tls: &TlsConfig, attempts: u32) -> Result<ClientSettings> {
