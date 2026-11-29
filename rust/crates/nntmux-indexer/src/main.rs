@@ -4,7 +4,9 @@
 //! `multiprocessing:releases`) stay the default. These commands are opt-in
 //! replacements that share the same database and run toggles.
 
+mod backfill;
 mod binaries;
+mod dates;
 mod role;
 
 use anyhow::{Context, Result, bail};
@@ -145,7 +147,8 @@ async fn run_role(role: Role, group: Option<String>) -> Result<()> {
         }
         Role::Binaries => binaries::run(&pool).await,
         Role::PartRepair => binaries::repair_one(&pool, group.as_deref().unwrap_or("")).await,
-        Role::Backfill | Role::Releases => bail!(
+        Role::Backfill => backfill::run(&pool).await,
+        Role::Releases => bail!(
             "`{}` is not implemented in the Rust indexer yet; keep the PHP CronJob for this role",
             role.name()
         ),

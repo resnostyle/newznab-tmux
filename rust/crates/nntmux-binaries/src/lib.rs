@@ -4,6 +4,7 @@
 
 pub mod blacklist;
 pub mod cleaning;
+pub mod dates;
 pub mod db;
 pub mod file_counter;
 pub mod header;

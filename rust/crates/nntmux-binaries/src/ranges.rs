@@ -26,7 +26,7 @@ pub struct NewGroupScan {
     /// `max_messages`, also the leftover buffer at the head of the group.
     pub message_buffer: i64,
     pub messages_to_scan: i64,
-    /// Set when `new_group_scan_method` is days. `daytopost` (M4) supplies the value.
+    /// Set when `new_group_scan_method` is days: the article `daytopost` found.
     pub days_first: Option<i64>,
 }
 

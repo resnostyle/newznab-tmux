@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sqlx::{MySql, MySqlPool, QueryBuilder, Transaction};
+use sqlx::{AssertSqlSafe, MySql, MySqlPool, QueryBuilder, Transaction};
 
 use crate::pipeline::PreparedHeader;
 use crate::schedule::GroupBacklog;
@@ -214,6 +214,144 @@ pub async fn advance_range_cursor(
     .bind(last_article)
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+/// `GetArticleRange` backfill mode. Only an older article moves `first_record` back,
+/// and the `first_record > ?` guard keeps parallel slices from undoing each other.
+pub async fn advance_first_record(
+    pool: &MySqlPool,
+    group_id: u32,
+    first_article: i64,
+    first_unix: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE usenet_groups \
+         SET first_record_postdate = FROM_UNIXTIME(?), first_record = ?, last_updated = NOW() \
+         WHERE id = ? AND first_record > ?",
+    )
+    .bind(first_unix)
+    .bind(first_article)
+    .bind(group_id)
+    .bind(first_article)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// How far back the safe backfill looks: `$backfilldays` in `safeBackfill()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackfillWindow {
+    /// `backfill_days_mode = 1`: each group's own `backfill_target`.
+    PerGroupTarget,
+    /// `backfill_days_mode = 2`, or any other mode with a fixed day count (`0` for others).
+    Days(i64),
+}
+
+/// The group a safe backfill walks this run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackfillCandidate {
+    pub id: u32,
+    pub name: String,
+    pub our_first: i64,
+    pub their_first: i64,
+}
+
+/// `BackfillRunner::safeBackfill()`'s group query, with its `ORDER BY` choice.
+/// `order` is `backfill_order`; anything outside 1..=5 means `a.last_record ASC`.
+pub async fn backfill_candidate(
+    pool: &MySqlPool,
+    order: u32,
+    window: BackfillWindow,
+) -> Result<Option<BackfillCandidate>, sqlx::Error> {
+    let order_by = match order {
+        1 => "ORDER BY g.first_record_postdate DESC",
+        2 => "ORDER BY g.first_record_postdate ASC",
+        3 => "ORDER BY g.name ASC",
+        4 => "ORDER BY g.name DESC",
+        5 => "ORDER BY a.last_record DESC",
+        _ => "ORDER BY a.last_record ASC",
+    };
+    let interval = match window {
+        BackfillWindow::PerGroupTarget => "g.backfill_target",
+        BackfillWindow::Days(_) => "?",
+    };
+    let sql = format!(
+        "SELECT g.id, g.name, CAST(g.first_record AS SIGNED), \
+         CAST(MAX(a.first_record) AS SIGNED) \
+         FROM usenet_groups g \
+         INNER JOIN short_groups a ON g.name = a.name \
+         WHERE g.first_record IS NOT NULL \
+         AND g.first_record_postdate IS NOT NULL \
+         AND g.backfill = 1 \
+         AND (NOW() - INTERVAL {interval} DAY) < g.first_record_postdate \
+         GROUP BY a.name, a.last_record, g.id, g.name, g.first_record, g.first_record_postdate \
+         {order_by} LIMIT 1"
+    );
+    // Only the fixed fragments picked above are interpolated; every value is bound.
+    let mut query = sqlx::query_as::<_, (u32, String, i64, i64)>(AssertSqlSafe(sql));
+    if let BackfillWindow::Days(days) = window {
+        query = query.bind(days);
+    }
+    let row = query.fetch_optional(pool).await?;
+    Ok(
+        row.map(|(id, name, our_first, their_first)| BackfillCandidate {
+            id,
+            name,
+            our_first,
+            their_first,
+        }),
+    )
+}
+
+/// `postdate()`'s local lookup: a stored part of this group already knows its date.
+/// `Some(None)` means the row exists but its collection has no date, which PHP
+/// treats as "no date" and replaces with the current time.
+pub async fn local_article_date(
+    pool: &MySqlPool,
+    group_id: u32,
+    article: i64,
+) -> Result<Option<Option<i64>>, sqlx::Error> {
+    let row = sqlx::query_as::<_, (Option<i64>,)>(
+        "SELECT CAST(UNIX_TIMESTAMP(c.date) AS SIGNED) \
+         FROM collections c \
+         INNER JOIN binaries b ON c.id = b.collections_id \
+         INNER JOIN parts p ON b.id = p.binaries_id \
+         WHERE p.number = ? AND c.groups_id = ? LIMIT 1",
+    )
+    .bind(article)
+    .bind(group_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(unix,)| unix))
+}
+
+/// Queue an untried range for part repair. Attempts stay at 0, and a number that
+/// is already queued is left alone, so a failed download does not spend a retry.
+pub async fn defer_range(
+    pool: &MySqlPool,
+    group_id: u32,
+    first: i64,
+    last: i64,
+) -> Result<(), sqlx::Error> {
+    if last < first {
+        return Ok(());
+    }
+    let mut start = first;
+    while start <= last {
+        let end = last.min(start.saturating_add(499));
+        let mut query =
+            QueryBuilder::<MySql>::new("INSERT INTO missed_parts (numberid, groups_id, attempts) ");
+        query.push_values(start..=end, |mut row, number| {
+            row.push_bind(number).push_bind(group_id).push("0");
+        });
+        query.push(" ON DUPLICATE KEY UPDATE numberid = numberid");
+        query.build().execute(pool).await?;
+        if end == last {
+            break;
+        }
+        start = end + 1;
+    }
     Ok(())
 }
 
