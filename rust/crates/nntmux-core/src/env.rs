@@ -10,7 +10,7 @@ pub fn get(name: &str) -> Option<String> {
     lookup(name, |key| std::env::var(key).ok())
 }
 
-fn lookup(name: &str, source: impl Fn(&str) -> Option<String>) -> Option<String> {
+pub(crate) fn lookup(name: &str, source: impl Fn(&str) -> Option<String>) -> Option<String> {
     let raw = source(name)?;
     match raw.to_ascii_lowercase().as_str() {
         "null" | "(null)" => None,
