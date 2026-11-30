@@ -1,0 +1,31 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Values.name }}-irc
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "nntmux.labels" (dict "root" . "component" "irc") | nindent 4 }}
+spec:
+  replicas: {{ .Values.irc.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ .Values.name }}
+      app.kubernetes.io/component: irc
+  template:
+    metadata:
+      labels:
+        {{- include "nntmux.labels" (dict "root" . "component" "irc") | nindent 8 }}
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        fsGroup: 33
+      containers:
+        - name: app
+          image: {{ include "nntmux.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["php", "artisan", "irc:scrape"]
+          {{- include "nntmux.envFrom" . | nindent 10 }}
+          {{- include "nntmux.volumeMounts" . | nindent 10 }}
+          resources:
+            {{- toYaml .Values.resources.irc | nindent 12 }}
+      {{- include "nntmux.volumes" . | nindent 6 }}

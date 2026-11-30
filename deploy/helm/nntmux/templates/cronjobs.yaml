@@ -1,0 +1,47 @@
+{{- range .Values.cronjobs }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $.Values.name }}-{{ .name }}
+  namespace: {{ $.Values.namespace }}
+  labels:
+    {{- include "nntmux.labels" (dict "root" $ "component" .name) | nindent 4 }}
+spec:
+  schedule: {{ .schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  {{- if and $.Values.rust.enabled (eq .name "backfill") }}
+  suspend: true
+  {{- end }}
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: {{ $.Values.config.NN_MULTIPROCESSING_MAX_CHILD_TIME | int }}
+      ttlSecondsAfterFinished: 300
+      backoffLimit: 0
+      template:
+        spec:
+          restartPolicy: Never
+          securityContext:
+            fsGroup: 33
+          containers:
+            - name: app
+              image: {{ include "nntmux.image" $ }}
+              imagePullPolicy: {{ $.Values.image.pullPolicy }}
+              {{- if .shell }}
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  {{- .shell | nindent 18 }}
+              {{- else }}
+              command:
+                {{- toYaml .command | nindent 16 }}
+              {{- end }}
+              {{- include "nntmux.envFrom" $ | nindent 14 }}
+              {{- include "nntmux.volumeMounts" $ | nindent 14 }}
+              resources:
+                {{- toYaml $.Values.resources.worker | nindent 16 }}
+          {{- include "nntmux.volumes" $ | nindent 10 }}
+{{- end }}

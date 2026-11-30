@@ -1,0 +1,41 @@
+{{- if .Values.rust.enabled }}
+{{- range $name, $job := .Values.rust.jobs }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $.Values.name }}-rust-{{ $name }}
+  namespace: {{ $.Values.namespace }}
+  labels:
+    {{- include "nntmux.labels" (dict "root" $ "component" (printf "rust-%s" $name)) | nindent 4 }}
+spec:
+  schedule: {{ $job.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: {{ $.Values.rust.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ $.Values.rust.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: {{ $.Values.rust.activeDeadlineSeconds }}
+      ttlSecondsAfterFinished: {{ $.Values.rust.ttlSecondsAfterFinished }}
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            {{- include "nntmux.labels" (dict "root" $ "component" (printf "rust-%s" $name)) | nindent 12 }}
+        spec:
+          restartPolicy: Never
+          securityContext:
+            fsGroup: 33
+          containers:
+            - name: app
+              image: {{ include "nntmux.rustImage" $ }}
+              imagePullPolicy: {{ $.Values.rust.image.pullPolicy }}
+              args:
+                {{- toYaml $job.args | nindent 16 }}
+              {{- include "nntmux.envFrom" $ | nindent 14 }}
+              {{- include "nntmux.volumeMounts" $ | nindent 14 }}
+              resources:
+                {{- toYaml $.Values.resources.worker | nindent 16 }}
+          {{- include "nntmux.volumes" $ | nindent 10 }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: nntmux
+description: NNTmux as it runs in deploy/k8s today, plus optional Rust CronJobs.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
