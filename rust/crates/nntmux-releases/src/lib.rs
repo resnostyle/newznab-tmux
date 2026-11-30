@@ -7,6 +7,7 @@
 pub mod cleanup;
 pub mod collections;
 pub mod naming;
+pub mod nzb;
 pub mod reconcile;
 pub mod sizing;
 pub mod stages;

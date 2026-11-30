@@ -4,8 +4,10 @@
 //! Runtime tunables that admins edit in the UI (threads, message limits, ...)
 //! live in the database instead; see [`crate::db`].
 
-use crate::Result;
-use crate::env;
+use chrono_tz::Tz;
+
+use crate::error::Error;
+use crate::{Result, env};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbConfig {
@@ -143,6 +145,44 @@ fn clamp(value: i64, low: usize, high: usize) -> usize {
     usize::try_from(value.max(0)).map_or(low, |value| value.clamp(low, high))
 }
 
+/// What the NZB writer reads: `PATH_TO_NZBS` (`config('nntmux_settings.path_to_nzbs')`),
+/// `APP_NAME` (`config('app.name')`, shown in the NZB footer) and `APP_TIMEZONE`
+/// (`config('app.timezone')`, the zone PHP's `now()` formats the NZB comment date in).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NzbConfig {
+    pub path_to_nzbs: String,
+    pub app_name: String,
+    pub app_timezone: Tz,
+}
+
+impl NzbConfig {
+    pub fn from_env() -> Result<Self> {
+        Self::from_source(|key| std::env::var(key).ok())
+    }
+
+    fn from_source(source: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let path_to_nzbs = env::lookup("PATH_TO_NZBS", &source)
+            .filter(|path| !path.trim().is_empty())
+            .ok_or_else(|| Error::InvalidEnv {
+                name: "PATH_TO_NZBS".into(),
+                message: "required to write NZB files".into(),
+            })?;
+        let app_timezone =
+            match env::lookup("APP_TIMEZONE", &source).filter(|zone| !zone.trim().is_empty()) {
+                Some(zone) => zone.trim().parse::<Tz>().map_err(|_| Error::InvalidEnv {
+                    name: "APP_TIMEZONE".into(),
+                    message: format!("unknown timezone {zone:?}"),
+                })?,
+                None => chrono_tz::UTC,
+            };
+        Ok(Self {
+            path_to_nzbs,
+            app_name: env::lookup("APP_NAME", &source).unwrap_or_else(|| "NNTmux".into()),
+            app_timezone,
+        })
+    }
+}
+
 /// Settings from `config/nntmux.php` that shape worker execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeConfig {
@@ -176,6 +216,46 @@ impl RuntimeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nzb_config_needs_a_nzb_path_and_defaults_the_app_name_and_timezone() {
+        let settings = |key: &str| match key {
+            "PATH_TO_NZBS" => Some("/var/www/nntmux/storage/nzb/".to_owned()),
+            _ => None,
+        };
+        let config = NzbConfig::from_source(settings).unwrap();
+        assert_eq!(config.path_to_nzbs, "/var/www/nntmux/storage/nzb/");
+        assert_eq!(config.app_name, "NNTmux");
+        assert_eq!(config.app_timezone, chrono_tz::UTC);
+    }
+
+    #[test]
+    fn nzb_config_reads_the_app_timezone_and_rejects_unknown_zones() {
+        let zoned = |zone: &'static str| {
+            NzbConfig::from_source(move |key| match key {
+                "PATH_TO_NZBS" => Some("/nzb".to_owned()),
+                "APP_TIMEZONE" => Some(zone.to_owned()),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            zoned("America/New_York").unwrap().app_timezone,
+            chrono_tz::America::New_York
+        );
+        assert!(matches!(
+            zoned("Not/AZone"),
+            Err(Error::InvalidEnv { name, .. }) if name == "APP_TIMEZONE"
+        ));
+    }
+
+    #[test]
+    fn nzb_config_rejects_a_missing_or_blank_nzb_path() {
+        let missing = NzbConfig::from_source(|_| None);
+        assert!(matches!(missing, Err(Error::InvalidEnv { name, .. }) if name == "PATH_TO_NZBS"));
+
+        let blank = NzbConfig::from_source(|key| (key == "PATH_TO_NZBS").then(|| "  ".to_owned()));
+        assert!(blank.is_err());
+    }
 
     #[test]
     fn chunk_sizes_are_clamped_like_php() {
