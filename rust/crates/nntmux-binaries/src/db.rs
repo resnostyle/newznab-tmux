@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use nntmux_core::db::is_lock_error;
 use sqlx::{AssertSqlSafe, MySql, MySqlPool, QueryBuilder, Transaction};
 
 use crate::pipeline::PreparedHeader;
@@ -820,14 +821,4 @@ async fn touch_last_seen(
     separated.push_unseparated(")");
     query.build().execute(&mut **tx).await?;
     Ok(())
-}
-
-fn is_lock_error(err: &sqlx::Error) -> bool {
-    let Some(db) = err.as_database_error() else {
-        return false;
-    };
-    matches!(
-        db.code().as_deref(),
-        Some("1205" | "1213" | "1020" | "40001")
-    )
 }

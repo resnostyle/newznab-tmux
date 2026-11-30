@@ -7,6 +7,7 @@
 mod backfill;
 mod binaries;
 mod dates;
+mod releases;
 mod role;
 
 use anyhow::{Context, Result, bail};
@@ -36,7 +37,13 @@ enum Command {
     /// Scan old headers for backfill groups (`multiprocessing:safe backfill`).
     Backfill,
     /// Build releases and NZBs from complete collections (`multiprocessing:releases`).
-    Releases,
+    Releases {
+        /// Run only the collection stages (stuck cleanup, reconcile, sizing, unwanted
+        /// deletes). Release creation is not ported yet, so without this flag the job
+        /// refuses to run.
+        #[arg(long)]
+        collection_stages_only: bool,
+    },
     /// Retry articles recorded in `missed_parts` for one group (`binaries:part-repair`).
     PartRepair {
         /// Usenet group name, for example `alt.binaries.example`.
@@ -60,7 +67,16 @@ async fn main() -> Result<()> {
         Command::GroupsUpdate => run_role(Role::GroupsUpdate, None).await,
         Command::Binaries => run_role(Role::Binaries, None).await,
         Command::Backfill => run_role(Role::Backfill, None).await,
-        Command::Releases => run_role(Role::Releases, None).await,
+        Command::Releases {
+            collection_stages_only,
+        } => {
+            let role = if collection_stages_only {
+                Role::ReleaseCollections
+            } else {
+                Role::Releases
+            };
+            run_role(role, None).await
+        }
         Command::PartRepair { group } => {
             info!(%group, "part-repair requested");
             run_role(Role::PartRepair, Some(group)).await
@@ -148,8 +164,10 @@ async fn run_role(role: Role, group: Option<String>) -> Result<()> {
         Role::Binaries => binaries::run(&pool).await,
         Role::PartRepair => binaries::repair_one(&pool, group.as_deref().unwrap_or("")).await,
         Role::Backfill => backfill::run(&pool).await,
+        Role::ReleaseCollections => releases::run_collection_stages(&pool).await,
         Role::Releases => bail!(
-            "`{}` is not implemented in the Rust indexer yet; keep the PHP CronJob for this role",
+            "`{}` cannot create releases in the Rust indexer yet; keep the PHP CronJob for this role \
+             (`releases --collection-stages-only` runs the collection stages alone)",
             role.name()
         ),
     }

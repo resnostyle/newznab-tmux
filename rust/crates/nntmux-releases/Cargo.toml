@@ -10,7 +10,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+chrono.workspace = true
 nntmux-core.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 serde.workspace = true

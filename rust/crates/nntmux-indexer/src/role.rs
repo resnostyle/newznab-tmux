@@ -7,6 +7,8 @@ pub enum Role {
     Binaries,
     Backfill,
     Releases,
+    /// `releases --collection-stages-only`: stages 1-3 of the releases pass.
+    ReleaseCollections,
     PartRepair,
 }
 
@@ -18,6 +20,7 @@ impl Role {
             Self::Binaries => "binaries",
             Self::Backfill => "backfill",
             Self::Releases => "releases",
+            Self::ReleaseCollections => "releases-collection-stages",
             Self::PartRepair => "part-repair",
         }
     }
@@ -29,7 +32,7 @@ impl Role {
         match self {
             Self::GroupsUpdate | Self::Binaries | Self::PartRepair => toggles.binaries_enabled,
             Self::Backfill => toggles.backfill_enabled(),
-            Self::Releases => toggles.releases_enabled,
+            Self::Releases | Self::ReleaseCollections => toggles.releases_enabled,
         }
     }
 }
@@ -54,6 +57,12 @@ mod tests {
         assert!(Role::PartRepair.enabled(&only_binaries));
         assert!(!Role::Backfill.enabled(&only_binaries));
         assert!(!Role::Releases.enabled(&only_binaries));
+        assert!(!Role::ReleaseCollections.enabled(&only_binaries));
+    }
+
+    #[test]
+    fn the_collection_stages_follow_the_releases_switch() {
+        assert!(Role::ReleaseCollections.enabled(&toggles(false, 0, true)));
     }
 
     #[test]
