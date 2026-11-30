@@ -1,0 +1,43 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Values.name }}-binaries
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "nntmux.labels" (dict "root" . "component" "binaries") | nindent 4 }}
+spec:
+  {{- if .Values.rust.enabled }}
+  replicas: 0
+  {{- else }}
+  replicas: {{ .Values.binaries.replicas }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ .Values.name }}
+      app.kubernetes.io/component: binaries
+  template:
+    metadata:
+      labels:
+        {{- include "nntmux.labels" (dict "root" . "component" "binaries") | nindent 8 }}
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        fsGroup: 33
+      containers:
+        - name: app
+          image: {{ include "nntmux.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /bin/sh
+            - -c
+            - |
+              mkdir -p /app/storage/logs /app/storage/nzb /app/storage/tmp/unrar /app/storage/tmp/unzip
+              while true; do
+                php artisan multiprocessing:safe binaries
+                sleep "${NNTMUX_BINARIES_SLEEP:-60}"
+              done
+          {{- include "nntmux.envFrom" . | nindent 10 }}
+          {{- include "nntmux.volumeMounts" . | nindent 10 }}
+          resources:
+            {{- toYaml .Values.resources.worker | nindent 12 }}
+      {{- include "nntmux.volumes" . | nindent 6 }}

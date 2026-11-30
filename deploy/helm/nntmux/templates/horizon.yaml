@@ -1,0 +1,31 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Values.name }}-horizon
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "nntmux.labels" (dict "root" . "component" "horizon") | nindent 4 }}
+spec:
+  replicas: {{ .Values.horizon.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ .Values.name }}
+      app.kubernetes.io/component: horizon
+  template:
+    metadata:
+      labels:
+        {{- include "nntmux.labels" (dict "root" . "component" "horizon") | nindent 8 }}
+    spec:
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        fsGroup: 33
+      containers:
+        - name: app
+          image: {{ include "nntmux.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["php", "artisan", "horizon"]
+          {{- include "nntmux.envFrom" . | nindent 10 }}
+          {{- include "nntmux.volumeMounts" . | nindent 10 }}
+          resources:
+            {{- toYaml .Values.resources.horizon | nindent 12 }}
+      {{- include "nntmux.volumes" . | nindent 6 }}

@@ -1,0 +1,21 @@
+NNTmux is installed in namespace {{ .Values.namespace }}.
+
+The PHP workloads match deploy/k8s: web, horizon, scheduler, the binaries and
+releases loops, and the post-process CronJobs. Tmux is not started. MariaDB,
+Redis, and search are not part of this chart.
+
+{{- if .Values.rust.enabled }}
+
+Rust CronJobs are on. The PHP binaries Deployment is scaled to 0 and the PHP
+backfill CronJob is suspended. The PHP releases loop is still running, because
+the Rust indexer cannot create releases yet.
+{{- else }}
+
+Rust CronJobs are off. Set rust.enabled to true only after the nntmux-rust
+image is in the cluster registry, and only when the PHP binaries and backfill
+workloads should stop.
+{{- end }}
+
+Set a ReadWriteMany storage class before installing if the default class is
+ReadWriteOnly. Replace the placeholder secret values, or set existingSecret.
+Leave Tmux running off in Admin so the scheduler does not start it.
