@@ -38,7 +38,8 @@ spec:
                 /app/storage/tmp/unzip \
                 /app/public/covers \
                 /app/_install
-              touch /app/_install/install.lock
+              # Do not create _install/install.lock here: it marks the install initialized
+              # before nntmux:deploy-init runs, which then refuses to initialize the database.
           {{- include "nntmux.envFrom" . | nindent 10 }}
           {{- include "nntmux.volumeMounts" . | nindent 10 }}
       containers:
