@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use chrono::NaiveDateTime;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use sqlx::{FromRow, MySqlPool};
 
@@ -144,4 +145,28 @@ impl RunToggles {
     pub fn backfill_enabled(&self) -> bool {
         self.backfill_mode != 0
     }
+}
+
+/// `processing_runtime_states.last_binary_run_at`: when the binaries job last ran.
+/// The releases stuck-collection cutoff counts back from it (`ProcessReleasesSettings::lastRunTime`).
+pub async fn last_binary_run_at(pool: &MySqlPool) -> Result<Option<NaiveDateTime>> {
+    let row: Option<(Option<NaiveDateTime>,)> =
+        sqlx::query_as("SELECT last_binary_run_at FROM processing_runtime_states WHERE id = ?")
+            .bind(SINGLETON_ID)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.and_then(|(at,)| at))
+}
+
+/// Deadlock or lock-wait errors (1205, 1213, 1020, 40001). A transaction that hit one
+/// rolled back, so the caller may retry the whole unit.
+#[must_use]
+pub fn is_lock_error(err: &sqlx::Error) -> bool {
+    let Some(db) = err.as_database_error() else {
+        return false;
+    };
+    matches!(
+        db.code().as_deref(),
+        Some("1205" | "1213" | "1020" | "40001")
+    )
 }

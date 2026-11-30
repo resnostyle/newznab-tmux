@@ -149,6 +149,9 @@ pub struct RuntimeConfig {
     /// Hard limit for one worker task (`NN_CONCURRENCY_TIMEOUT`, falling back to
     /// `NN_MULTIPROCESSING_MAX_CHILD_TIME`, default 1800 s).
     pub worker_timeout_secs: u64,
+    /// `NN_NZBSPLIT_REQUIRE_COMPLETE_SETS` (default true): hold NZBSPLIT collections until
+    /// every declared file has arrived instead of lowering their file count.
+    pub nzbsplit_require_complete_sets: bool,
 }
 
 impl RuntimeConfig {
@@ -162,6 +165,10 @@ impl RuntimeConfig {
         };
         Ok(Self {
             worker_timeout_secs,
+            nzbsplit_require_complete_sets: env::bool_or(
+                "NN_NZBSPLIT_REQUIRE_COMPLETE_SETS",
+                true,
+            )?,
         })
     }
 }

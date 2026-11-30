@@ -141,7 +141,7 @@ Status key: [ ] pending  [~] in progress  [x] done
     - CI: .github/workflows/rust.yml (fmt, clippy -D warnings, test, image
       build).
 
-[~] M2  NNTP client (nntmux-nntp)
+[x] M2  NNTP client (nntmux-nntp)
     DONE so far (cargo test: 31 nntp tests passing against a scripted
       TCP server, clippy -D warnings and fmt clean):
       TLS/TCP connect (5s connect timeout, socket timeout on every read
@@ -178,7 +178,7 @@ Status key: [ ] pending  [~] in progress  [x] done
     - XZVER is not used anywhere; yEnc is only for BODY (postprocess), so
       neither is needed for phase 1.
 
-[~] M3  Binaries (mirrors BinariesRunner::safeBinaries())
+[x] M3  Binaries (mirrors BinariesRunner::safeBinaries())
     DONE so far (cargo test, clippy -D warnings, fmt; storage checked on
       mariadb:11.4.8 with the ignored test `nntmux-binaries --test store`):
       groups-update refreshes short_groups from LIST ACTIVE for active or
@@ -195,9 +195,8 @@ Status key: [ ] pending  [~] in progress  [x] done
       disables the group. `nntmux-indexer binaries`, `groups-update` and
       `part-repair` run this. One NNTP connection per job, up to
       binary_threads at a time.
-    NOT in M3:
-      - new_group_scan_method = days still uses the message-count window.
-        daytopost is M4; the job logs a warning when days mode is set.
+    KNOWN LIMITS in M3:
+      - new_group_scan_method = days uses daytopost, added in M4.
       - The database pool for a binaries run is one connection, so the
         workers share it. NNTP fetches run in parallel.
     - groups-update: refresh short_groups (same as `groups:update`).
@@ -230,7 +229,21 @@ Status key: [ ] pending  [~] in progress  [x] done
       updateGroupAfterScan); write processing_runtime_states.last_binary_run_at
       (releases uses it for the stuck-collection cutoff).
 
-[ ] M4  Backfill (mirrors BackfillRunner::safeBackfill())
+[x] M4  Backfill (mirrors BackfillRunner::safeBackfill())
+    DONE (cargo test; SQL checked on mariadb:11.4.8 with the ignored test
+      `nntmux-binaries --test backfill_store`; merged in PR #14, closes #5):
+      backfill_candidate (backfill_order, per-group target or fixed days),
+      daytopost in nntmux-indexer dates.rs (local parts lookup, single-article
+      XOVER, randomized step-away), newest-first slices sized by
+      quantity * threads, first_record cursor moves only back, failed ranges
+      queued in missed_parts with attempts 0.
+    OPEN decisions / limits:
+      - No live NNTP run for backfill yet.
+      - disable_backfill_group is read only by the admin BackfillService,
+        not by the cron path. Decide whether the Rust runner honours it.
+      - backfill_days_mode = 0 selects no groups (matches PHP's
+        INTERVAL 0 DAY). Confirm that is the intent.
+      - Safe-date windows use UTC midnight; PHP uses the app timezone.
     - Group pick: backfill_order (1..6), backfill_days_mode
       (per-group backfill_target or safe_backfill_date), one group per run.
     - Descending get-range jobs sized by backfill_quantity * threads.
@@ -239,7 +252,33 @@ Status key: [ ] pending  [~] in progress  [x] done
     - first_record / first_record_postdate updates, disable_backfill_group.
     - Reuses the M3 scan and storage code in "backfill" mode.
 
-[ ] M5  Releases stages 1-5 (mirrors ProcessReleasesCommand)
+[~] M5  Releases stages 1-5 (mirrors ProcessReleasesCommand)
+    PR 1 (rust/releases-stage1), DONE in nntmux-releases, tested on
+      mariadb:11.4.8 with the ignored test `nntmux-releases --test stages_store`:
+      stage 1a stuck-collection cleanup (cutoff from
+      processing_runtime_states.last_binary_run_at minus collection_timeout_hours),
+      stage 1b reconcileIncompleteCollections (the PHP statements, two keyset
+      passes: CompleteParts rows, then rows older than collection_delay_hours;
+      the stale cutoff uses the database NOW(); NN_NZBSPLIT_REQUIRE_COMPLETE_SETS
+      hold), stage 2 sized promotion, stage 3 unwanted deletes (par2-only,
+      empty, min/max size, min files; group limit beats site limit). Shared
+      collection delete runs each chunk in one transaction and retries lock
+      errors.
+    Wired: `nntmux-indexer releases --collection-stages-only` runs stages 1-3
+      for every active or backfill group that has collections, at most
+      release_threads groups at a time (its own pool, one connection per
+      group in flight), then exits non-zero if any group failed. It honours
+      the releases admin switch and refuses CBP_OBFUSCATED_ENABLED=true.
+      Plain `releases` still refuses to run, because release creation is not
+      ported, so a CronJob cannot half-replace the PHP job. Smoke-tested
+      against mariadb:11.4.8 with the built binary.
+    OPEN in M5:
+      - The obfuscated assembler (assembleObfuscatedUploads).
+      - The global pass after the per-group tasks (stage 5, plus M6's
+        releases:end-work).
+      - Deliberate difference: PHP gives up silently after lock retries.
+        Rust returns the error so the CronJob fails loudly.
+      - "now" is UTC; PHP uses the app timezone (same issue as M4).
     Per-group tasks bounded by release_threads, then one global pass.
     1. Stuck-collection delete, then reconcileIncompleteCollections (both
        passes, nzbsplit_require_complete_sets hold). If

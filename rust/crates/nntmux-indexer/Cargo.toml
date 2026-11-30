@@ -20,6 +20,7 @@ clap.workspace = true
 nntmux-binaries.workspace = true
 nntmux-core.workspace = true
 nntmux-nntp.workspace = true
+nntmux-releases.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true
